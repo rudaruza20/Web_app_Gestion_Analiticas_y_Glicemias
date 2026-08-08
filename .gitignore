@@ -1,0 +1,73 @@
+# ─────────────────────────────────────────────────────────────
+# SECRETOS Y CONFIGURACIÓN LOCAL  (nunca subir)
+# ─────────────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# ─────────────────────────────────────────────────────────────
+# DATOS DE PACIENTE / SALUD  (nunca subir — PHI)
+# Informes mySugr, analíticas, exports, backups de BD…
+# ─────────────────────────────────────────────────────────────
+*.pdf
+*.csv
+*.xlsx
+*.xls
+*.dump
+*.sql.gz
+*.backup
+backups/
+datos/
+data/
+pacientes/
+
+# ─────────────────────────────────────────────────────────────
+# Dependencias
+# ─────────────────────────────────────────────────────────────
+node_modules/
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# ─────────────────────────────────────────────────────────────
+# Builds y artefactos
+# ─────────────────────────────────────────────────────────────
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# ─────────────────────────────────────────────────────────────
+# Logs y temporales
+# ─────────────────────────────────────────────────────────────
+*.log
+logs/
+*.bk
+*.bk[0-9]
+*.bak
+*.tmp
+*~
+
+# ─────────────────────────────────────────────────────────────
+# Supabase — estado local del CLI (la BD vive en Docker, fuera
+# del repo; solo versionamos migrations/ y config.toml)
+# ─────────────────────────────────────────────────────────────
+supabase/.branches/
+supabase/.temp/
+supabase/.env
+supabase/volumes/
+
+# ─────────────────────────────────────────────────────────────
+# Editores y SO
+# ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

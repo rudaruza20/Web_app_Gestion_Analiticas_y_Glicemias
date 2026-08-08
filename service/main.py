@@ -1,0 +1,880 @@
+import base64
+import io
+import json
+import os
+import re
+from datetime import datetime
+
+import anthropic
+import pdfplumber
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+
+load_dotenv()
+
+app = FastAPI(title="Extracción de PDFs médicos")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://localhost:4173"],
+    allow_methods=["POST"],
+    allow_headers=["*"],
+)
+
+_anthropic = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+
+# Umbral mínimo de caracteres para considerar que pdfplumber extrajo contenido útil
+_MARKDOWN_MIN_CHARS = 200
+
+# System prompt para entrada Markdown (flujo principal — tokens mínimos)
+_SYSTEM_PROMPT_MARKDOWN = """Eres un extractor de datos de analíticas de sangre.
+Recibirás el contenido en texto/Markdown de una analítica de laboratorio y debes extraer ÚNICAMENTE los valores numéricos presentes.
+
+Devuelve SOLO un objeto JSON válido con esta estructura exacta, sin ningún texto adicional:
+{
+  "fecha": "YYYY-MM-DD",
+  "laboratorio": "nombre del laboratorio o null si no aparece",
+  "valores": [
+    {
+      "parametro": "nombre exacto del parámetro",
+      "valor": numero,
+      "unidad": "unidad o null",
+      "rango_min": numero o null,
+      "rango_max": numero o null
+    }
+  ]
+}
+
+Reglas:
+- La fecha debe estar en formato ISO 8601 (YYYY-MM-DD). Si hay varias fechas, usa la de extracción/resultado.
+- Los valores numéricos deben ser números, no strings.
+- Si un rango aparece como "70 - 100", rango_min=70 y rango_max=100.
+- Si no hay rango de referencia para un parámetro, usa null.
+- Incluye TODOS los parámetros con valor numérico que encuentres.
+- No incluyas parámetros sin valor numérico.
+- Las tablas pueden tener una columna con \\* o \\*\\* que indica que el valor está fuera del rango de referencia. Ese marcador NO es parte del valor numérico; ignóralo y extrae solo el número.
+- No añadas explicaciones, solo el JSON."""
+
+# System prompt para entrada PDF base64 (fallback — PDFs escaneados)
+_SYSTEM_PROMPT_PDF = """Eres un extractor de datos de analíticas de sangre.
+Recibirás el PDF de una analítica de laboratorio y debes extraer ÚNICAMENTE los valores numéricos presentes.
+
+Devuelve SOLO un objeto JSON válido con esta estructura exacta, sin ningún texto adicional:
+{
+  "fecha": "YYYY-MM-DD",
+  "laboratorio": "nombre del laboratorio o null si no aparece",
+  "valores": [
+    {
+      "parametro": "nombre exacto del parámetro",
+      "valor": numero,
+      "unidad": "unidad o null",
+      "rango_min": numero o null,
+      "rango_max": numero o null
+    }
+  ]
+}
+
+Reglas:
+- La fecha debe estar en formato ISO 8601 (YYYY-MM-DD). Si hay varias fechas, usa la de extracción/resultado.
+- Los valores numéricos deben ser números, no strings.
+- Si un rango aparece como "70 - 100", rango_min=70 y rango_max=100.
+- Si no hay rango de referencia para un parámetro, usa null.
+- Incluye TODOS los parámetros con valor numérico que encuentres en el PDF.
+- No incluyas parámetros sin valor numérico.
+- No añadas explicaciones, solo el JSON."""
+
+
+# ---------------------------------------------------------------------------
+# Endpoint principal: analíticas de sangre
+# ---------------------------------------------------------------------------
+
+@app.post("/extract/blood-test")
+async def extract_blood_test(file: UploadFile = File(...)):
+    if file.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="El archivo debe ser un PDF")
+
+    pdf_bytes = await file.read()
+    if len(pdf_bytes) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="El PDF supera el límite de 20 MB")
+
+    # --- Intento 1: Markdown con pdfplumber (barato, rápido) ---
+    markdown = _pdf_to_markdown(pdf_bytes)
+
+    if len(markdown.strip()) >= _MARKDOWN_MIN_CHARS:
+        try:
+            return await _extract_from_markdown(markdown)
+        except Exception:
+            # Si falla la extracción del Markdown, caemos al fallback
+            pass
+
+    # --- Fallback: PDF en base64 (PDFs escaneados o layouts complejos) ---
+    return await _extract_from_pdf_b64(pdf_bytes)
+
+
+# ---------------------------------------------------------------------------
+# Extracción vía Markdown (flujo principal)
+# ---------------------------------------------------------------------------
+
+async def _extract_from_markdown(markdown: str) -> dict:
+    response = _anthropic.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=4096,
+        system=[
+            {
+                "type": "text",
+                "text": _SYSTEM_PROMPT_MARKDOWN,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+        messages=[
+            {
+                "role": "user",
+                "content": f"Extrae los datos de esta analítica y devuelve el JSON:\n\n{markdown}",
+            }
+        ],
+    )
+    return _parse_llm_response(response)
+
+
+# ---------------------------------------------------------------------------
+# Fallback: PDF en base64 (PDFs escaneados)
+# ---------------------------------------------------------------------------
+
+async def _extract_from_pdf_b64(pdf_bytes: bytes) -> dict:
+    pdf_b64 = base64.standard_b64encode(pdf_bytes).decode("utf-8")
+
+    response = _anthropic.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=4096,
+        system=[
+            {
+                "type": "text",
+                "text": _SYSTEM_PROMPT_PDF,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "document",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": pdf_b64,
+                        },
+                    },
+                    {
+                        "type": "text",
+                        "text": "Extrae los datos de esta analítica y devuelve el JSON.",
+                    },
+                ],
+            }
+        ],
+    )
+    return _parse_llm_response(response)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _pdf_to_markdown(pdf_bytes: bytes) -> str:
+    """
+    Convierte un PDF con texto nativo a Markdown usando pdfplumber.
+    Devuelve string vacío si el PDF es una imagen escaneada.
+
+    Estrategia de doble capa:
+    1. Tablas → Markdown tables (estructura clara para el LLM).
+    2. Texto crudo completo de la página → siempre incluido como respaldo.
+
+    La capa 2 garantiza que parámetros cuyos nombres y valores pdfplumber
+    coloca en elementos PDF distintos (nombre en texto libre, valor en
+    micro-tabla o viceversa) siempre lleguen juntos al modelo, ya que
+    extract_text() preserva la relación espacial de toda la página.
+    La leve duplicación de datos no afecta la precisión del LLM y sigue
+    siendo mucho más económica que enviar el PDF en base64.
+    """
+    lines = []
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            # ── Capa 1: tablas estructuradas ─────────────────────────────
+            tables = page.extract_tables()
+            for table in tables:
+                if not table:
+                    continue
+                md_table = _table_to_markdown(table)
+                if md_table:
+                    lines.append(md_table)
+
+            # ── Capa 2: texto crudo completo (ningún dato queda huérfano) ─
+            raw_text = page.extract_text() or ""
+            if raw_text.strip():
+                lines.append(raw_text.strip())
+
+    return "\n\n".join(lines)
+
+
+# Términos que indican que una fila es cabecera de tabla (no datos)
+_HEADER_TERMS = {
+    "examen", "resultado", "unidades", "rango", "metodo", "método",
+    "referencia", "parametro", "parámetro", "valor", "item", "ítem",
+}
+
+
+def _table_to_markdown(table: list) -> str:
+    """
+    Convierte una tabla de pdfplumber a formato Markdown.
+
+    - Escapa | y * para evitar interpretación Markdown errónea.
+    - Detecta si la primera fila es una cabecera real (contiene términos
+      de encabezado de laboratorio). Si no lo es, inserta una cabecera
+      vacía para que el Markdown sea válido y todos los datos queden
+      como filas de datos.
+    """
+    if not table:
+        return ""
+
+    def clean(cell) -> str:
+        if not cell:
+            return ""
+        return (str(cell)
+                .replace("|", "\\|")
+                .replace("*", "\\*")   # * y ** son marcadores de rango, no Markdown
+                .replace("\n", " ")
+                .strip())
+
+    rows = [[clean(c) for c in row] for row in table]
+    if not rows:
+        return ""
+
+    col_count = max(len(r) for r in rows)
+    rows = [r + [""] * (col_count - len(r)) for r in rows]
+
+    separator = "| " + " | ".join(["---"] * col_count) + " |"
+
+    # ¿La primera fila es una cabecera real de la tabla?
+    first_row_text = " ".join(rows[0]).lower()
+    is_real_header = any(term in first_row_text for term in _HEADER_TERMS)
+
+    if is_real_header:
+        # Primera fila = cabecera, resto = datos
+        header = "| " + " | ".join(rows[0]) + " |"
+        body = "\n".join("| " + " | ".join(r) + " |" for r in rows[1:])
+        return f"{header}\n{separator}\n{body}" if body else f"{header}\n{separator}"
+    else:
+        # Todas las filas son datos: cabecera vacía genérica + todas las filas
+        empty_header = "| " + " | ".join([""] * col_count) + " |"
+        body = "\n".join("| " + " | ".join(r) + " |" for r in rows)
+        return f"{empty_header}\n{separator}\n{body}"
+
+
+def _parse_llm_response(response) -> dict:
+    """Extrae y valida el JSON de la respuesta del modelo.
+
+    Normaliza los nombres de parámetro a minúsculas para garantizar
+    consistencia en la base de datos independientemente del formato
+    que devuelva el LLM.
+    """
+    raw_text = response.content[0].text.strip()
+
+    # Tolerar backticks o texto extra alrededor del JSON
+    match = re.search(r"\{[\s\S]*\}", raw_text)
+    if not match:
+        raise HTTPException(status_code=502, detail="El modelo no devolvió JSON válido")
+
+    try:
+        data = json.loads(match.group())
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail=f"JSON inválido: {exc}") from exc
+
+    # Normalizar nombres de parámetro a minúsculas
+    if "valores" in data and isinstance(data["valores"], list):
+        for v in data["valores"]:
+            if isinstance(v.get("parametro"), str):
+                v["parametro"] = v["parametro"].lower()
+
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Endpoint: glicemia (parser determinista, cero tokens)
+# ---------------------------------------------------------------------------
+
+@app.post("/extract/glucose")
+async def extract_glucose(file: UploadFile = File(...)):
+    if file.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="El archivo debe ser un PDF")
+
+    pdf_bytes = await file.read()
+    lecturas = _parse_glucose_pdf(pdf_bytes)
+
+    if not lecturas:
+        raise HTTPException(
+            status_code=422,
+            detail="No se encontraron lecturas de glicemia en el PDF. Verifica que sea el formato correcto.",
+        )
+
+    return {"lecturas": lecturas}
+
+
+def _parse_glucose_pdf(pdf_bytes: bytes) -> list[dict]:
+    """
+    Detecta el formato del PDF y delega al parser adecuado.
+    Actualmente soporta: mySugr, tablas genéricas y texto libre.
+    """
+    # Detección de formato mySugr
+    if _is_mysugr_format(pdf_bytes):
+        lecturas = _parse_mysugr_pdf(pdf_bytes)
+        if lecturas:
+            return _deduplicate_glucose(lecturas)
+
+    # Parser genérico (tablas + texto libre)
+    lecturas = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            tables = page.extract_tables()
+            for table in tables:
+                lecturas.extend(_process_glucose_table(table))
+            if not tables:
+                text = page.extract_text() or ""
+                lecturas.extend(_parse_glucose_text(text))
+
+    return _deduplicate_glucose(lecturas)
+
+
+def _deduplicate_glucose(lecturas: list[dict]) -> list[dict]:
+    seen = set()
+    unique = []
+    for r in lecturas:
+        key = (r["fecha_hora"], r["valor_mgdl"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(r)
+    return sorted(unique, key=lambda r: r["fecha_hora"])
+
+
+# ---------------------------------------------------------------------------
+# Parser mySugr
+# ---------------------------------------------------------------------------
+
+# Slots de 2 horas comenzando a la 1:00 am (12 slots por día)
+_MYSUGR_TIMES = [
+    "01:00", "03:00", "05:00", "07:00", "09:00", "11:00",
+    "13:00", "15:00", "17:00", "19:00", "21:00", "23:00",
+]
+
+# Mapeo de nombres de meses en español
+_MONTHS_ES = {
+    "enero": 1, "febrero": 2, "marzo": 3, "abril": 4,
+    "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
+    "septiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12,
+}
+
+# Patrón para detectar cabecera de día: "DOM, 10." / "LUN, 11." / "SÁB, 16." etc.
+# Incluye mayúsculas acentuadas (Á, É, Í, Ó, Ú, Ü, Ñ) porque "SÁB" (sábado) y
+# "MIÉ" (miércoles) contienen letras no ASCII; con solo [A-Z] el sábado no se
+# detectaba y sus lecturas se asignaban al día anterior.
+_DAY_HEADER_RE = re.compile(r"[A-ZÁÉÍÓÚÜÑ]{2,3}[^,\d]*,\s*(\d{1,2})\.")
+
+# Notas al pie: se extraen con una función dedicada (ver _extract_footnotes)
+
+
+def _is_mysugr_format(pdf_bytes: bytes) -> bool:
+    """Detecta si el PDF fue exportado por la app mySugr."""
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            text = (pdf.pages[0].extract_text() or "").lower()
+            return "mysugr" in text
+    except Exception:
+        return False
+
+
+def _parse_mysugr_pdf(pdf_bytes: bytes) -> list[dict]:
+    """
+    Parser específico para el informe semanal de mySugr.
+
+    Estructura de la tabla (26 columnas):
+      col 0        → etiqueta de fila (nombre del día o "Basal\\nBolo\\nGlucemia...")
+      cols 1-24    → 12 slots temporales × 2 columnas c/u (slot = (col-1)//2)
+      col 25       → TOTAL (ignorado)
+
+    Superíndices: pdfplumber concatena "32²" → "322".
+    Se resuelven usando análisis de tamaño de fuente: los superíndices son
+    caracteres dígito con tamaño < 75% de la mediana de la página. Se detecta
+    qué dígito final de cada celda es superíndice comparando con el bbox de la celda.
+
+    Las notas al pie tienen alcance POR DÍA: los índices (1, 2, 3…) se reinician
+    para cada día, por lo que se extraen agrupadas por día (ver
+    _extract_footnotes_by_day) y se buscan usando el día de la lectura.
+    """
+    lecturas = []
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page_num, page in enumerate(pdf.pages):
+            if page_num == 0:
+                continue  # Página 1 = resumen, sin lecturas individuales
+
+            page_text = page.extract_text() or ""
+            week = _extract_week_range(page_text)
+            if not week:
+                continue
+
+            # Notas al pie agrupadas por día de esta página
+            footnotes_by_day = _extract_footnotes_by_day(page_text)
+
+            # Detectar posiciones de superíndices por tamaño de fuente
+            superscript_chars = _detect_superscript_chars(page)
+
+            # Usar find_tables() para tener tanto datos como bounding boxes
+            table_objs = page.find_tables()
+            if not table_objs:
+                continue
+
+            table_obj = table_objs[0]
+            table_data = table_obj.extract()
+
+            current_day = None
+
+            for row_idx, row in enumerate(table_data):
+                if not row:
+                    continue
+
+                col0 = str(row[0]).strip() if row[0] else ""
+                day_match = _DAY_HEADER_RE.search(col0)
+                if day_match:
+                    current_day = int(day_match.group(1))
+                    continue
+
+                if row[0] is None and current_day:
+                    # Obtener bounding boxes de las celdas de esta fila
+                    try:
+                        cell_bboxes = table_obj.rows[row_idx].cells
+                    except (IndexError, AttributeError):
+                        cell_bboxes = []
+
+                    for col_idx in range(1, min(25, len(row))):
+                        cell = row[col_idx]
+                        if not cell or not str(cell).strip():
+                            continue
+
+                        cell_str = str(cell).strip()
+                        bbox = cell_bboxes[col_idx] if col_idx < len(cell_bboxes) else None
+
+                        valor, marker = _resolve_cell_value(
+                            cell_str, bbox, superscript_chars
+                        )
+                        if valor is None or not (10 <= valor <= 600):
+                            continue
+
+                        day_notes = footnotes_by_day.get(current_day, {})
+                        nota = day_notes.get(marker, "") if marker else ""
+                        # Prefijo LO/HI para visibilidad en la previsualización
+                        if valor == 10.0:
+                            nota = ("LO" + (f" / {nota}" if nota else "")).strip()
+                        elif valor == 600.0:
+                            nota = ("HI" + (f" / {nota}" if nota else "")).strip()
+
+                        slot = (col_idx - 1) // 2
+                        if slot >= len(_MYSUGR_TIMES):
+                            continue
+
+                        # El mes/año se resuelve por día porque una semana puede
+                        # cruzar el límite de mes (oct 26 → nov 1) o de año (dic → ene).
+                        yy, mm = _day_to_year_month(current_day, week)
+                        fecha_hora = (
+                            f"{yy:04d}-{mm:02d}-{current_day:02d}"
+                            f" {_MYSUGR_TIMES[slot]}"
+                        )
+                        lecturas.append({
+                            "fecha_hora": fecha_hora,
+                            "valor_mgdl": valor,
+                            "notas": nota,
+                        })
+
+    return lecturas
+
+
+def _detect_superscript_chars(page) -> list[dict]:
+    """
+    Devuelve los caracteres dígito que son superíndices en la página.
+    Un superíndice se detecta por tener tamaño de fuente < 75% de la mediana.
+    """
+    digit_chars = [
+        c for c in page.chars
+        if c.get("text", "").strip().isdigit() and c.get("size", 0) > 0
+    ]
+    if not digit_chars:
+        return []
+    sizes = sorted(c["size"] for c in digit_chars)
+    median = sizes[len(sizes) // 2]
+    threshold = median * 0.75
+    return [c for c in digit_chars if c["size"] < threshold]
+
+
+def _resolve_cell_value(
+    cell_str: str,
+    bbox: tuple | None,
+    superscript_chars: list[dict],
+) -> tuple[float | None, str | None]:
+    """
+    Devuelve (valor_glucosa, marcador_superindice) para una celda.
+
+    Si la celda contiene un superíndice (detectado por bbox + tamaño de fuente),
+    lo separa del valor y devuelve el marcador por separado.
+    Si no hay superíndice, devuelve (valor, None).
+    """
+    # Encontrar superíndices dentro del bbox de esta celda
+    super_in_cell = ""
+    if bbox and superscript_chars:
+        x0, top, x1, bottom = bbox
+        supers_here = [
+            c for c in superscript_chars
+            if x0 <= c["x0"] <= x1 and top <= c["top"] <= bottom
+        ]
+        if supers_here:
+            # Ordenar por posición x para concatenar el marcador correctamente
+            supers_here.sort(key=lambda c: c["x0"])
+            super_in_cell = "".join(c["text"] for c in supers_here)
+
+    # Separar base y marcador antes de comprobar LO/HI
+    if super_in_cell:
+        if cell_str.endswith(super_in_cell):
+            base_str, marker = cell_str[: -len(super_in_cell)], super_in_cell
+        elif cell_str.startswith(super_in_cell):
+            base_str, marker = cell_str[len(super_in_cell):], super_in_cell
+        else:
+            base_str, marker = cell_str, super_in_cell
+    else:
+        base_str, marker = cell_str, None
+        # Fallback: si la detección por tamaño de fuente no capturó el superíndice,
+        # detectar patrón "LO"/"HI" seguido de dígitos directamente en el string
+        # (ej. "LO2" cuando el "2" no fue identificado como superíndice por bbox/size)
+        lo_hi_match = re.match(r'^(LO|HI)(\d+)$', cell_str.strip(), re.IGNORECASE)
+        if lo_hi_match:
+            base_str = lo_hi_match.group(1)
+            marker = lo_hi_match.group(2)
+
+    # Detectar indicadores de límite de dispositivo (LO / HI)
+    base_upper = base_str.strip().upper()
+    if base_upper == "LO":
+        return 10.0, marker
+    if base_upper == "HI":
+        return 600.0, marker
+
+    # Intentar parseo numérico con superíndice separado
+    if marker:
+        try:
+            v = float(base_str)
+            if 10 <= v <= 600:
+                return v, marker
+        except ValueError:
+            pass
+
+    # Sin superíndice / fallback: parseo directo
+    try:
+        v = float(cell_str)
+        if 10 <= v <= 600:
+            return v, None
+        # >600: fallback sin info de fuente (PDF con superíndices no detectados)
+        if v > 600:
+            for n in (1, 2):
+                try:
+                    base_v = float(cell_str[:-n])
+                    if 10 <= base_v <= 600:
+                        return base_v, cell_str[-n:]
+                except ValueError:
+                    pass
+    except ValueError:
+        pass
+
+    return None, None
+
+
+# Pie de página del informe mySugr; nunca forma parte de una nota.
+_FOOTER_RE = re.compile(r"Informe creado|mysugr\.com|Página\s+\d+\s+de\s+\d+", re.IGNORECASE)
+
+
+def _extract_footnotes_by_day(page_text: str) -> dict[int, dict]:
+    """
+    Extrae notas al pie agrupadas por día.
+
+    En el informe mySugr los índices de nota (1, 2, 3…) se reinician para CADA
+    día y las notas aparecen justo debajo de la fila del día al que pertenecen.
+    Por tanto deben asociarse al día correcto y no a toda la página: de lo
+    contrario el índice "1" del martes pisaría al "1" del miércoles.
+
+    Se segmenta el texto por los encabezados de día ("MAR, 24.", "MIÉ, 25.") y
+    se extraen las notas dentro de cada segmento.
+    """
+    headers = list(_DAY_HEADER_RE.finditer(page_text))
+    by_day: dict[int, dict] = {}
+    for i, m in enumerate(headers):
+        day = int(m.group(1))
+        start = m.end()
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(page_text)
+        by_day[day] = _extract_footnotes(page_text[start:end])
+    return by_day
+
+
+def _extract_footnotes(page_text: str) -> dict:
+    """
+    Extrae notas al pie de un segmento de texto mySugr (normalmente de un día).
+
+    Soporta dos formatos:
+      Formato A (con barra): "1 / Me quedo dormida   2 / 19, me quedo dormida."
+      Formato B (sin barra): "3 Promedio de LO, 71 mg/dL" (índice + mayúscula)
+
+    El texto de una nota PUEDE empezar por dígito (p.ej. "19, me quedo dormida")
+    y PUEDE contener '/' (p.ej. "71 mg/dL"). pdfplumber suele unir todas las
+    notas de un día en una sola línea con espacios simples y puede partir una
+    nota larga en varias líneas (continuación). La frontera entre notas se
+    detecta por el INICIO de la siguiente nota.
+    """
+    footnotes: dict[str, str] = {}
+
+    # Aislar la región de notas: empieza en la primera línea que arranca con un
+    # índice "N /" y llega hasta el final del segmento. Así se excluye la fila de
+    # datos de glucemia ("Glucemia 70 LO 77 …", donde "70 LO" parece índice +
+    # mayúscula) y se unen las líneas de continuación ("…incomoda," / "sudorosa.").
+    # Se DETIENE en el pie de página ("Informe creado…", "Página N de M",
+    # "mysugr.com/apps"), que no es parte de ninguna nota.
+    lines = page_text.splitlines()
+    start = None
+    for i, ln in enumerate(lines):
+        if re.match(r"\s*\d{1,2}\s*/", ln):
+            start = i
+            break
+    if start is None:
+        return footnotes
+    kept = []
+    for ln in lines[start:]:
+        if _FOOTER_RE.search(ln):
+            break
+        if ln.strip():
+            kept.append(ln.strip())
+    blob = " ".join(kept)
+
+    # Frontera = inicio de la siguiente nota:
+    #   - Formato A: "N /"  (índice + barra)
+    #   - Formato B: índice + espacio + MAYÚSCULA ("3 Promedio")
+    # No corta en "71 mg/dL" (no es dígito-barra; "mg" minúscula) ni en
+    # "16, incomoda" (coma, no mayúscula) ni en "las 6 estaba" (minúscula).
+    _NEXT = r"(?:\s+\d{1,2}\s*/|\s+\d{1,2}\s+[A-ZÁÉÍÓÚ])"
+
+    # Formato A: "N / Texto"
+    for m in re.finditer(rf"(?:^|\s)(\d{{1,2}})\s*/\s*(\S.*?)(?={_NEXT}|\s*$)", blob):
+        key = m.group(1)
+        if key not in footnotes:
+            footnotes[key] = m.group(2).strip()
+
+    # Formato B: "N Texto" (sin barra, índice + mayúscula)
+    for m in re.finditer(rf"(?:^|\s)(\d{{1,2}})\s+([A-ZÁÉÍÓÚ].*?)(?={_NEXT}|\s*$)", blob):
+        key = m.group(1)
+        if key not in footnotes:
+            footnotes[key] = m.group(2).strip()
+
+    return footnotes
+
+
+
+# Rango de semana: "dom octubre 19 2025 - sáb octubre 25 2025".
+# Se capturan mes/día/año de AMBOS extremos porque una semana puede cruzar el
+# límite de mes o de año. Se parsea SOLO esta línea (no todo el texto) para no
+# confundir con el pie de página ("Informe creado el 26 de febrero de 2026…"),
+# que antes hacía que se leyera el mes equivocado.
+_MONTH_NAMES = "|".join(_MONTHS_ES.keys())
+_WEEK_RANGE_RE = re.compile(
+    rf"({_MONTH_NAMES})\s+(\d{{1,2}})\s+(20\d{{2}})"
+    rf"\s*[-–—]\s*(?:[a-záéíóúñ]{{2,4}}\.?\s+)?"
+    rf"({_MONTH_NAMES})\s+(\d{{1,2}})\s+(20\d{{2}})",
+    re.IGNORECASE,
+)
+
+
+def _extract_week_range(text: str):
+    """
+    Devuelve (mes_ini, día_ini, año_ini, mes_fin, día_fin, año_fin) o None.
+    """
+    mt = _WEEK_RANGE_RE.search(text)
+    if not mt:
+        return None
+    return (
+        _MONTHS_ES[mt.group(1).lower()], int(mt.group(2)), int(mt.group(3)),
+        _MONTHS_ES[mt.group(4).lower()], int(mt.group(5)), int(mt.group(6)),
+    )
+
+
+def _day_to_year_month(day: int, week: tuple) -> tuple[int, int]:
+    """
+    Asigna año/mes a un número de día dentro de la semana. La semana es contigua
+    (día_ini … fin de mes, 1 … día_fin); por eso los días >= día_ini pertenecen
+    al mes/año inicial y el resto al mes/año final.
+    """
+    sm, sd, sy, em, ed, ey = week
+    if day >= sd:
+        return sy, sm
+    return ey, em
+
+
+def _process_glucose_table(table: list) -> list[dict]:
+    lecturas = []
+    if not table or len(table) < 2:
+        return lecturas
+
+    header = [str(c).lower().strip() if c else "" for c in table[0]]
+    date_idx = _find_col(header, ["fecha", "date", "día"])
+    time_idx = _find_col(header, ["hora", "time", "hh:mm"])
+    val_idx = _find_col(header, ["glucosa", "glucose", "valor", "mg/dl", "result"])
+    notes_idx = _find_col(header, ["notas", "notes", "contexto", "tipo", "event"])
+
+    if date_idx is None and val_idx is None:
+        date_idx, time_idx, val_idx, notes_idx = _guess_columns(table)
+
+    if val_idx is None:
+        return lecturas
+
+    for row in table[1:]:
+        if not row or len(row) <= val_idx:
+            continue
+        lectura = _parse_glucose_row(row, date_idx, time_idx, val_idx, notes_idx)
+        if lectura:
+            lecturas.append(lectura)
+
+    return lecturas
+
+
+def _find_col(header: list[str], keywords: list[str]) -> int | None:
+    for i, cell in enumerate(header):
+        if any(kw in cell for kw in keywords):
+            return i
+    return None
+
+
+def _guess_columns(table: list) -> tuple:
+    date_idx = time_idx = val_idx = notes_idx = None
+    if len(table) < 2:
+        return date_idx, time_idx, val_idx, notes_idx
+
+    samples = table[1:min(5, len(table))]
+    for col_i in range(len(table[0])):
+        values = [str(row[col_i]).strip() if row and col_i < len(row) and row[col_i] else "" for row in samples]
+        if any(_is_date(v) for v in values) and date_idx is None:
+            date_idx = col_i
+        elif any(_is_time(v) for v in values) and time_idx is None:
+            time_idx = col_i
+        elif any(_is_glucose_value(v) for v in values) and val_idx is None:
+            val_idx = col_i
+
+    return date_idx, time_idx, val_idx, notes_idx
+
+
+def _parse_glucose_row(row, date_idx, time_idx, val_idx, notes_idx) -> dict | None:
+    def cell(idx):
+        if idx is None or idx >= len(row):
+            return ""
+        return str(row[idx]).strip() if row[idx] else ""
+
+    val_str = cell(val_idx)
+    val_upper = val_str.strip().upper()
+    if val_upper == "LO":
+        valor = 10.0
+        lo_hi_prefix = "LO"
+    elif val_upper == "HI":
+        valor = 600.0
+        lo_hi_prefix = "HI"
+    else:
+        try:
+            valor = float(val_str.replace(",", "."))
+        except ValueError:
+            return None
+        if not (10 <= valor <= 600):
+            return None
+        lo_hi_prefix = ""
+
+    date_str = cell(date_idx)
+    time_str = cell(time_idx)
+    fecha_hora = _build_datetime(date_str, time_str)
+    if not fecha_hora:
+        return None
+
+    notas = cell(notes_idx) if notes_idx is not None else ""
+    if lo_hi_prefix:
+        notas = (lo_hi_prefix + (f" / {notas}" if notas else "")).strip()
+    return {"fecha_hora": fecha_hora, "valor_mgdl": valor, "notas": notas}
+
+
+def _parse_glucose_text(text: str) -> list[dict]:
+    lecturas = []
+    pattern = re.compile(
+        r"(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})\s+(\d{1,2}:\d{2})\s+(\d{2,3})"
+    )
+    for m in pattern.finditer(text):
+        fecha_hora = _build_datetime(m.group(1), m.group(2))
+        if not fecha_hora:
+            continue
+        try:
+            valor = float(m.group(3))
+        except ValueError:
+            continue
+        if 20 <= valor <= 600:
+            lecturas.append({"fecha_hora": fecha_hora, "valor_mgdl": valor, "notas": ""})
+    return lecturas
+
+
+# --- helpers de parsing de fechas/horas ---
+
+_DATE_FMTS = [
+    "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+    "%d/%m/%y", "%d-%m-%y",
+    "%Y-%m-%d", "%Y/%m/%d",
+    "%m/%d/%Y", "%m-%d-%Y",
+]
+_TIME_FMTS = ["%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M%p"]
+
+
+def _is_date(s: str) -> bool:
+    return any(_try_parse_date(s, fmt) for fmt in _DATE_FMTS)
+
+
+def _is_time(s: str) -> bool:
+    return bool(re.match(r"^\d{1,2}:\d{2}", s))
+
+
+def _is_glucose_value(s: str) -> bool:
+    try:
+        v = float(s.replace(",", "."))
+        return 20 <= v <= 600
+    except ValueError:
+        return False
+
+
+def _try_parse_date(s: str, fmt: str):
+    try:
+        return datetime.strptime(s.strip(), fmt)
+    except ValueError:
+        return None
+
+
+def _build_datetime(date_str: str, time_str: str) -> str | None:
+    dt = None
+    for fmt in _DATE_FMTS:
+        dt = _try_parse_date(date_str, fmt)
+        if dt:
+            break
+    if not dt:
+        return None
+
+    if time_str:
+        for fmt in _TIME_FMTS:
+            try:
+                t = datetime.strptime(time_str.strip(), fmt)
+                dt = dt.replace(hour=t.hour, minute=t.minute, second=t.second)
+                break
+            except ValueError:
+                continue
+
+    return dt.strftime("%Y-%m-%d %H:%M")
