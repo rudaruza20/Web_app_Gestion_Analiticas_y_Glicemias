@@ -29,6 +29,13 @@ _anthropic = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 # Umbral mínimo de caracteres para considerar que pdfplumber extrajo contenido útil
 _MARKDOWN_MIN_CHARS = 200
 
+# Tope de tokens de salida para la extracción.
+# Una analítica completa de hospital puede superar los 140 parámetros; a ~40
+# tokens por objeto JSON el resultado ronda los 6.000 tokens. Con el límite
+# anterior (4096) la respuesta se truncaba a mitad de objeto y el JSON quedaba
+# corrupto. Es solo un tope: no se factura lo que no se genera.
+_MAX_TOKENS_EXTRACCION = 16384
+
 # System prompt para entrada Markdown (flujo principal — tokens mínimos)
 _SYSTEM_PROMPT_MARKDOWN = """Eres un extractor de datos de analíticas de sangre.
 Recibirás el contenido en texto/Markdown de una analítica de laboratorio y debes extraer ÚNICAMENTE los valores numéricos presentes.
@@ -121,7 +128,7 @@ async def extract_blood_test(file: UploadFile = File(...)):
 async def _extract_from_markdown(markdown: str) -> dict:
     response = _anthropic.messages.create(
         model="claude-haiku-4-5-20251001",
-        max_tokens=4096,
+        max_tokens=_MAX_TOKENS_EXTRACCION,
         system=[
             {
                 "type": "text",
@@ -148,7 +155,7 @@ async def _extract_from_pdf_b64(pdf_bytes: bytes) -> dict:
 
     response = _anthropic.messages.create(
         model="claude-haiku-4-5-20251001",
-        max_tokens=4096,
+        max_tokens=_MAX_TOKENS_EXTRACCION,
         system=[
             {
                 "type": "text",
@@ -281,6 +288,18 @@ def _parse_llm_response(response) -> dict:
     consistencia en la base de datos independientemente del formato
     que devuelva el LLM.
     """
+    # Si la respuesta se cortó por el tope de tokens, el JSON queda incompleto.
+    # Se detecta aquí para dar un mensaje accionable en lugar del error de
+    # sintaxis que produciría json.loads sobre un fragmento truncado.
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "La analítica es demasiado extensa y la extracción se truncó. "
+                "Prueba a dividir el PDF en partes o súbelo por secciones."
+            ),
+        )
+
     raw_text = response.content[0].text.strip()
 
     # Tolerar backticks o texto extra alrededor del JSON
