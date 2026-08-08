@@ -17,6 +17,7 @@ import { jsPDF } from 'jspdf'
 import autoTable from 'jspdf-autotable'
 import { supabase } from '../lib/supabase'
 import ChartExportButton from '../components/ChartExportButton'
+import { usePublicarContexto } from '../lib/ChatContext'
 
 // Pinta una banda translúcida entre opts.min y opts.max en el eje Y, detrás de
 // los puntos/líneas. Solo se dibuja en el gráfico que declara plugins.refBand
@@ -164,6 +165,16 @@ export default function DashboardGlicemiaPage() {
 
   const cellInput = 'w-full bg-transparent border border-transparent rounded px-2 py-1 text-sm ' +
     'hover:border-gray-200 focus:border-purple-400 focus:ring-1 focus:ring-purple-400 focus:outline-none'
+
+  // Contexto para el asistente de análisis
+  usePublicarContexto({
+    vista: 'Glicemias',
+    desde: desde || null,
+    hasta: hasta || null,
+    umbral: umbralOp && umbralVal ? `${umbralOp === 'gt' ? '>' : '<'} ${umbralVal} mg/dL` : null,
+    notas: notasFilter || null,
+    registros: datos.length ? `${datos.length} lecturas` : null,
+  })
 
   function SaveStatus() {
     if (!saveStatus) return null

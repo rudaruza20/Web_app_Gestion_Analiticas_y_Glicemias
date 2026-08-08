@@ -1,6 +1,8 @@
 import { Outlet, NavLink, useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
+import { ChatProvider } from '../lib/ChatContext'
+import ChatAsistente from './ChatAsistente'
 
 const navItems = [
   { to: '/analiticas', label: 'Subir Analítica' },
@@ -20,6 +22,7 @@ export default function DashboardLayout() {
   }
 
   return (
+    <ChatProvider>
     <div className="min-h-screen bg-gray-50 flex flex-col">
       <header className="bg-white shadow-sm">
         <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
@@ -64,6 +67,9 @@ export default function DashboardLayout() {
       <main className="flex-1 max-w-6xl mx-auto w-full px-4 py-8">
         <Outlet />
       </main>
+
+      <ChatAsistente />
     </div>
+    </ChatProvider>
   )
 }

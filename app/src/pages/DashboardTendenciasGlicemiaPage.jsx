@@ -11,6 +11,7 @@ import {
 import { Line } from 'react-chartjs-2'
 import { supabase } from '../lib/supabase'
 import ChartExportButton from '../components/ChartExportButton'
+import { usePublicarContexto } from '../lib/ChatContext'
 
 ChartJS.register(LinearScale, PointElement, LineElement, Title, Tooltip, Legend)
 
@@ -132,6 +133,15 @@ export default function DashboardTendenciasGlicemiaPage() {
   function updateRange(id, field, value) {
     setRanges(prev => prev.map(r => (r.id === id ? { ...r, [field]: value } : r)))
   }
+
+  // Contexto para el asistente de análisis
+  usePublicarContexto({
+    vista: 'Tendencias por horario',
+    franja: `${horaDesde}–${horaHasta}`,
+    rangos: ranges.filter(r => r.desde && r.hasta).length
+      ? ranges.filter(r => r.desde && r.hasta).map(r => `${r.desde}..${r.hasta}`).join(' / ')
+      : null,
+  })
 
   function labelDe(r) {
     if (r.label.trim()) return r.label.trim()

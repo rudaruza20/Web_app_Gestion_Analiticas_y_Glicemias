@@ -13,6 +13,7 @@ import {
 import { Line } from 'react-chartjs-2'
 import { supabase } from '../lib/supabase'
 import ChartExportButton from '../components/ChartExportButton'
+import { usePublicarContexto } from '../lib/ChatContext'
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath()
@@ -103,6 +104,15 @@ export default function DashboardAnaliticasPage() {
 
   // Coerción numérica tolerante (permite string vacío durante la edición)
   const num = v => (v === '' || v === null || v === undefined ? null : Number(v))
+
+  // Contexto para el asistente de análisis
+  usePublicarContexto({
+    vista: 'Analíticas',
+    parametro: selectedParam || null,
+    desde: desde || null,
+    hasta: hasta || null,
+    registros: datos.length ? `${datos.length} valores` : null,
+  })
 
   // Cargar lista de parámetros disponibles
   useEffect(() => {

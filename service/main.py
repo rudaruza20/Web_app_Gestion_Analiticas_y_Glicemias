@@ -7,9 +7,11 @@ from datetime import datetime
 
 import anthropic
 import pdfplumber
+import psycopg
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 load_dotenv()
 
@@ -878,3 +880,300 @@ def _build_datetime(date_str: str, time_str: str) -> str | None:
                 continue
 
     return dt.strftime("%Y-%m-%d %H:%M")
+
+
+# ===========================================================================
+# Chatbot analítico
+# ===========================================================================
+#
+# El modelo genera SQL contra el esquema real y el backend lo ejecuta bajo
+# tres capas de protección:
+#   1. Validación sintáctica (solo SELECT/WITH, sin sentencias encadenadas)
+#   2. Transacción READ ONLY  -> garantía a nivel de motor Postgres
+#   3. Límites de recursos    -> statement_timeout y tope de filas
+#
+# Se eligió SQL generado frente a herramientas predefinidas porque las
+# preguntas analíticas útiles (correlaciones, agrupación por franja horaria,
+# comparativas por trimestre) requieren consultas a medida.
+
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+# Contexto clínico del paciente: se lee del entorno para no versionar datos
+# de salud en el repositorio.
+CONTEXTO_CLINICO = os.environ.get("CONTEXTO_CLINICO", "").strip()
+
+_CHAT_MAX_ITERACIONES = 5   # tope de llamadas a herramienta por pregunta
+_CHAT_MAX_FILAS = 200       # filas devueltas al modelo por consulta
+_CHAT_MAX_HISTORIAL = 10    # mensajes de historial conservados
+
+# Literales entre comillas simples: se eliminan antes de buscar palabras
+# prohibidas para no dar falsos positivos (p.ej. una nota que diga "update").
+_RE_LITERALES = re.compile(r"'[^']*'")
+
+_RE_PROHIBIDAS = re.compile(
+    r"\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|"
+    r"vacuum|reindex|dblink|lo_import|lo_export|pg_read_file|pg_ls_dir)\b",
+    re.IGNORECASE,
+)
+
+
+def _validar_sql(sql: str) -> str:
+    """Valida que la consulta sea de solo lectura. Lanza ValueError si no."""
+    limpia = sql.strip().rstrip(";").strip()
+    if not limpia:
+        raise ValueError("La consulta está vacía.")
+    if not re.match(r"^(select|with)\b", limpia, re.IGNORECASE):
+        raise ValueError("Solo se permiten consultas SELECT o WITH.")
+    if ";" in limpia:
+        raise ValueError("No se permiten varias sentencias en una consulta.")
+    sin_literales = _RE_LITERALES.sub("''", limpia)
+    prohibida = _RE_PROHIBIDAS.search(sin_literales)
+    if prohibida:
+        raise ValueError(f"Operación no permitida: {prohibida.group(1).upper()}.")
+    return limpia
+
+
+def _ejecutar_sql(sql: str) -> tuple[list[str], list[tuple], bool]:
+    """Ejecuta la consulta en una transacción de solo lectura.
+
+    Devuelve (columnas, filas, truncado).
+    """
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL no está configurada en el entorno.")
+
+    with psycopg.connect(DATABASE_URL, connect_timeout=5) as conn:
+        conn.read_only = True          # el motor rechaza cualquier escritura
+        with conn.cursor() as cur:
+            cur.execute("SET statement_timeout = 8000")
+            cur.execute(sql)
+            if cur.description is None:
+                return [], [], False
+            columnas = [d.name for d in cur.description]
+            filas = cur.fetchmany(_CHAT_MAX_FILAS)
+            truncado = len(cur.fetchmany(1)) > 0
+    return columnas, filas, truncado
+
+
+def _formatear_resultado(columnas: list[str], filas: list[tuple], truncado: bool) -> str:
+    """Serializa el resultado en texto tabular compacto para el modelo."""
+    if not columnas:
+        return "La consulta no devolvió columnas."
+    if not filas:
+        return "Sin resultados (0 filas)."
+
+    lineas = [" | ".join(columnas)]
+    for fila in filas:
+        lineas.append(" | ".join("NULL" if v is None else str(v) for v in fila))
+    cabecera = f"{len(filas)} fila(s)"
+    if truncado:
+        cabecera += f" (truncado a {_CHAT_MAX_FILAS}; usa agregaciones o LIMIT)"
+    return cabecera + "\n" + "\n".join(lineas)
+
+
+def _listar_parametros() -> list[str]:
+    """Nombres exactos de parámetro presentes en la base de datos."""
+    try:
+        _, filas, _ = _ejecutar_sql(
+            "SELECT DISTINCT parametro FROM analitica_valores ORDER BY parametro"
+        )
+        return [f[0] for f in filas if f[0]]
+    except Exception:
+        return []
+
+
+_ESQUEMA = """\
+analiticas
+  id uuid PK | paciente_id uuid | fecha date | laboratorio text
+  tipo varchar(50)      -- contexto del examen: "Control Pediatria", "Hospitalizacion", ...
+  archivo_path text | archivo_hash text | creado_en timestamptz
+
+analitica_valores
+  id uuid PK | analitica_id uuid -> analiticas.id
+  parametro text        -- SIEMPRE en minúsculas
+  valor numeric | unidad text | rango_min numeric | rango_max numeric
+  nota varchar(50)      -- contexto de la medición concreta
+
+glicemias
+  id uuid PK | paciente_id uuid | fecha_hora timestamptz
+  valor_mgdl numeric | notas text | creado_en timestamptz
+
+pacientes
+  id uuid PK | (perfil del paciente)"""
+
+
+def _system_prompt_chat() -> str:
+    parametros = _listar_parametros()
+    lista = "\n".join(f"  - {p}" for p in parametros) if parametros else "  (sin datos)"
+    hoy = datetime.now().strftime("%Y-%m-%d")
+
+    bloque_clinico = ""
+    if CONTEXTO_CLINICO:
+        bloque_clinico = f"\n## Contexto clínico del paciente\n{CONTEXTO_CLINICO}\n"
+
+    return f"""\
+Eres un asistente de análisis de datos de salud integrado en una aplicación de
+seguimiento de analíticas de sangre y glicemias. Respondes SIEMPRE en español.
+
+Fecha de hoy: {hoy}
+
+## Esquema de la base de datos (PostgreSQL)
+{_ESQUEMA}
+
+## Nombres exactos de parámetro disponibles
+Usa estos literales exactos en los WHERE; no inventes ni adivines nombres.
+{lista}
+
+## Sinónimos y equivalencias
+- "lactato (gasometria)" y "acido lactico" son EL MISMO analito (unidades distintas).
+- Existen variantes con y sin tilde ("eosinofilos" / "eosinófilos"), y con sufijo
+  "%" para porcentajes frente al recuento absoluto. Considera ambas si procede.
+- Hay parámetros de gasometría duplicados respecto a los de bioquímica
+  (p.ej. "glucosa (gasometria)" vs "glucosa (basal)"): no los mezcles sin avisar.
+{bloque_clinico}
+## Cómo trabajar
+1. Traduce la pregunta a UNA consulta SQL y ejecútala con la herramienta.
+2. Puedes encadenar varias consultas si necesitas afinar el análisis.
+3. Interpreta los resultados con lenguaje claro y orientado al cuidador.
+
+## Reglas de interpretación (importantes)
+- Indica SIEMPRE el número de observaciones (n) en que se basa una conclusión.
+  Con n < 5 advierte explícitamente de que el resultado no es concluyente.
+- Antes de interpretar tendencias, consulta `analiticas.tipo` y
+  `analitica_valores.nota`: muchas muestras se tomaron durante hospitalizaciones
+  o crisis agudas y NO son comparables con controles ambulatorios. Señala este
+  factor de confusión cuando exista.
+- Distingue correlación de causalidad. Menciona los valores atípicos en lugar de
+  dejar que distorsionen una media o una correlación.
+- Si los datos no bastan para responder, dilo con claridad en vez de especular.
+
+## Límites
+- Realizas análisis DESCRIPTIVO de los datos registrados.
+- NO emites diagnósticos, NO ajustas tratamientos ni dosis, y NO sustituyes
+  criterio médico. Ante preguntas de esa naturaleza, aporta el dato y recomienda
+  consultarlo con el equipo médico.
+
+## Formato
+Markdown conciso. Usa tablas para comparativas, negrita para las cifras clave.
+Evita respuestas largas cuando una tabla y dos frases bastan."""
+
+
+_HERRAMIENTAS_CHAT = [
+    {
+        "name": "ejecutar_sql",
+        "description": (
+            "Ejecuta una consulta SQL de SOLO LECTURA sobre la base de datos del "
+            "paciente y devuelve las filas resultantes. Solo se admiten SELECT y "
+            f"WITH. Devuelve como máximo {_CHAT_MAX_FILAS} filas, así que prefiere "
+            "agregaciones (COUNT, AVG, corr, GROUP BY) frente a volcados de filas."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "consulta": {
+                    "type": "string",
+                    "description": "Consulta PostgreSQL de solo lectura.",
+                }
+            },
+            "required": ["consulta"],
+        },
+    }
+]
+
+
+class MensajeChat(BaseModel):
+    rol: str      # "user" | "assistant"
+    texto: str
+
+
+class ChatRequest(BaseModel):
+    mensajes: list[MensajeChat]
+    contexto: dict | None = None
+
+
+@app.post("/chat")
+async def chat(req: ChatRequest):
+    if not req.mensajes:
+        raise HTTPException(status_code=400, detail="No se recibió ningún mensaje")
+    if not DATABASE_URL:
+        raise HTTPException(
+            status_code=500,
+            detail="DATABASE_URL no está configurada en service/.env",
+        )
+
+    historial = req.mensajes[-_CHAT_MAX_HISTORIAL:]
+    mensajes = [
+        {"role": "user" if m.rol == "user" else "assistant", "content": m.texto}
+        for m in historial
+    ]
+
+    # El contexto de la vista actual (filtros aplicados) se antepone a la última
+    # pregunta para que consultas como "¿y aquí por qué sube?" tengan sentido sin
+    # que el usuario repita el rango de fechas.
+    if req.contexto:
+        detalle = ", ".join(
+            f"{k}: {v}" for k, v in req.contexto.items() if v not in (None, "")
+        )
+        if detalle and mensajes and mensajes[-1]["role"] == "user":
+            mensajes[-1]["content"] = (
+                f"[Contexto de la vista actual del usuario -> {detalle}]\n\n"
+                f"{mensajes[-1]['content']}"
+            )
+
+    system = [{
+        "type": "text",
+        "text": _system_prompt_chat(),
+        "cache_control": {"type": "ephemeral"},
+    }]
+
+    pasos: list[dict] = []
+
+    for _ in range(_CHAT_MAX_ITERACIONES):
+        try:
+            respuesta = _anthropic.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=2048,
+                system=system,
+                tools=_HERRAMIENTAS_CHAT,
+                messages=mensajes,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Error del modelo: {exc}") from exc
+
+        if respuesta.stop_reason != "tool_use":
+            texto = "".join(b.text for b in respuesta.content if b.type == "text")
+            return {"respuesta": texto.strip(), "pasos": pasos}
+
+        mensajes.append({"role": "assistant", "content": respuesta.content})
+
+        resultados = []
+        for bloque in respuesta.content:
+            if bloque.type != "tool_use":
+                continue
+            consulta = (bloque.input or {}).get("consulta", "")
+            try:
+                sql = _validar_sql(consulta)
+                columnas, filas, truncado = _ejecutar_sql(sql)
+                contenido = _formatear_resultado(columnas, filas, truncado)
+                pasos.append({"sql": sql, "n_filas": len(filas), "truncado": truncado})
+                es_error = False
+            except Exception as exc:
+                contenido = f"Error al ejecutar la consulta: {exc}"
+                pasos.append({"sql": consulta, "error": str(exc)})
+                es_error = True
+
+            resultados.append({
+                "type": "tool_result",
+                "tool_use_id": bloque.id,
+                "content": contenido,
+                "is_error": es_error,
+            })
+
+        mensajes.append({"role": "user", "content": resultados})
+
+    return {
+        "respuesta": (
+            "No he podido completar el análisis en los pasos disponibles. "
+            "Prueba a formular la pregunta de forma más concreta."
+        ),
+        "pasos": pasos,
+    }
