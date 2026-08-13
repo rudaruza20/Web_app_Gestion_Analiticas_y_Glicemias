@@ -281,7 +281,7 @@ export default function AnaliticasPage() {
           paciente_id:   user.id,
           fecha:         preview.fecha,
           laboratorio:   preview.laboratorio || null,
-          tipo:          preview.tipo?.trim().slice(0, 50) || null,
+          tipo:          preview.tipo?.trim().slice(0, 100) || null,
           archivo_path:  path,
           archivo_hash:  fileHash || null,
         })
@@ -298,7 +298,7 @@ export default function AnaliticasPage() {
           unidad:       v.unidad || null,
           rango_min:    v.rango_min != null && v.rango_min !== '' ? parseFloat(v.rango_min) : null,
           rango_max:    v.rango_max != null && v.rango_max !== '' ? parseFloat(v.rango_max) : null,
-          nota:         v.nota?.trim().slice(0, 50) || null,
+          nota:         v.nota?.trim().slice(0, 100) || null,
         }))
 
       const { error: valErr } = await supabase.from('analitica_valores').insert(valoresPayload)
@@ -364,7 +364,7 @@ export default function AnaliticasPage() {
                       onBlur={e => saveAnalitica(a.id, 'laboratorio', e.target.value)} />
                   </td>
                   <td className="px-4 py-2 text-gray-600">
-                    <input type="text" className={listCellInput} placeholder="—" maxLength={50}
+                    <input type="text" className={listCellInput} placeholder="—" maxLength={100}
                       value={a.tipo ?? ''}
                       onChange={e => setAnaliticaLocal(a.id, 'tipo', e.target.value)}
                       onBlur={e => saveAnalitica(a.id, 'tipo', e.target.value)} />
@@ -526,9 +526,9 @@ export default function AnaliticasPage() {
               <input
                 type="text"
                 value={preview.tipo || ''}
-                onChange={e => handleTipoChange(e.target.value.slice(0, 50))}
+                onChange={e => handleTipoChange(e.target.value.slice(0, 100))}
                 placeholder="Ej.: Control mensual"
-                maxLength={50}
+                maxLength={100}
                 className="border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-52"
               />
             </div>
@@ -596,8 +596,8 @@ export default function AnaliticasPage() {
                       <td className="px-4 py-2">
                         <input
                           value={v.nota ?? ''}
-                          onChange={e => updateValor(i, 'nota', e.target.value.slice(0, 50))}
-                          maxLength={50}
+                          onChange={e => updateValor(i, 'nota', e.target.value.slice(0, 100))}
+                          maxLength={100}
                           placeholder={preview.tipo || '—'}
                           className={`w-36 ${inputBase} placeholder-gray-300`}
                         />
