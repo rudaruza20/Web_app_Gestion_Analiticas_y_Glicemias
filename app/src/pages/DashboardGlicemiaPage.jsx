@@ -37,9 +37,45 @@ const refBandPlugin = {
   },
 }
 
+// Rotula el número de lecturas de cada hora en la gráfica de dispersión.
+// Todas las etiquetas van a la MISMA altura, justo por encima de la lectura
+// más alta del conjunto: alinearlas sobre el máximo de cada columna daría una
+// fila irregular y difícil de leer.
+const hourCountsPlugin = {
+  id: 'hourCounts',
+  afterDatasetsDraw(chart, _args, opts) {
+    const conteos = opts?.conteos
+    if (!conteos?.length) return
+    const { ctx, chartArea, scales } = chart
+    if (!chartArea) return
+
+    // Un poco por encima del punto más alto, sin salirse del área de dibujo
+    const yMaxDato = scales.y.getPixelForValue(opts.valorMaximo)
+    const y = Math.max(chartArea.top + 9, yMaxDato - 14)
+
+    ctx.save()
+    ctx.font = '10px sans-serif'
+    ctx.fillStyle = '#6b7280'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+
+    let ultimoX = -Infinity
+    conteos.forEach(({ hora, n }) => {
+      const x = scales.x.getPixelForValue(hora)
+      if (x < chartArea.left || x > chartArea.right) return
+      // Evita amontonar etiquetas cuando las horas quedan muy juntas
+      const ancho = ctx.measureText(`n=${n}`).width
+      if (x - ultimoX < ancho + 6) return
+      ctx.fillText(`n=${n}`, x, y)
+      ultimoX = x
+    })
+    ctx.restore()
+  },
+}
+
 ChartJS.register(
   CategoryScale, LinearScale, PointElement, LineElement, BarElement, BarController,
-  Title, Tooltip, Legend, refBandPlugin
+  Title, Tooltip, Legend, refBandPlugin, hourCountsPlugin
 )
 
 const UMBRAL_OPS = [
@@ -379,7 +415,7 @@ export default function DashboardGlicemiaPage() {
           title: { display: true, text: 'mg/dL', font: { size: 14, weight: 'bold' } },
         },
         x: {
-          title: { display: true, text: 'Fecha', font: { size: 14, weight: 'bold' } },
+          title: { display: true, text: 'Fecha y Hora', font: { size: 14, weight: 'bold' } },
           ticks: {
             maxTicksLimit: 14,
             maxRotation: 0,
@@ -404,6 +440,27 @@ export default function DashboardGlicemiaPage() {
     }
     return groups
   }, [datos])
+
+  // Lecturas por hora del día y valor máximo, para rotular la dispersión
+  const scatterConteos = useMemo(() => {
+    const porHora = {}
+    let valorMaximo = 0
+    for (const g of Object.values(scatterGroups)) {
+      for (const p of g) {
+        const h = Math.floor(p.x)
+        porHora[h] = (porHora[h] || 0) + 1
+        if (p.y > valorMaximo) valorMaximo = p.y
+      }
+    }
+    return {
+      // +0,5 centra la etiqueta en la franja de la hora, no en su inicio
+      conteos: Object.keys(porHora)
+        .map(Number)
+        .sort((a, b) => a - b)
+        .map(h => ({ hora: h + 0.5, n: porHora[h] })),
+      valorMaximo,
+    }
+  }, [scatterGroups])
 
   const scatterData = {
     datasets: [
@@ -450,6 +507,7 @@ export default function DashboardGlicemiaPage() {
         },
         legend: { position: 'top' },
         refBand: { min: 70, max: 180, color: 'rgba(34,197,94,0.08)' },
+        hourCounts: scatterConteos,
         tooltip: {
           callbacks: {
             title: items => {
@@ -483,7 +541,7 @@ export default function DashboardGlicemiaPage() {
         },
       },
     }
-  }, [yBounds])
+  }, [yBounds, scatterConteos])
 
   // ── Histograma de hipoglucemias por hora del día (bajo demanda) ──────────
   const hypoHistogram = useMemo(() => {
