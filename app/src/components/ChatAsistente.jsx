@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { useChatContext, describirContexto } from '../lib/ChatContext'
+import { supabase } from '../lib/supabase'
 
 const CHAT_URL = import.meta.env.VITE_EXTRACTION_API_URL
 
@@ -135,6 +136,8 @@ export default function ChatAsistente() {
   const [cargando, setCargando] = useState(false)
   const [usarContexto, setUsarContexto] = useState(true)
   const [error, setError] = useState('')
+  // Se conserva para poder reintentar sin que el usuario reescriba la pregunta
+  const [ultimaPregunta, setUltimaPregunta] = useState('')
 
   const finRef = useRef(null)
   const inputRef = useRef(null)
@@ -157,20 +160,37 @@ export default function ChatAsistente() {
     return () => document.removeEventListener('keydown', onKey)
   }, [abierto])
 
-  async function enviar(texto) {
+  /**
+   * @param texto         pregunta a enviar (por defecto, lo escrito en el campo)
+   * @param historialBase historial sobre el que construir; al reintentar se
+   *                      pasa el hilo sin la pregunta que quedó sin responder,
+   *                      para no duplicarla
+   */
+  async function enviar(texto, historialBase) {
     const pregunta = (texto ?? entrada).trim()
     if (!pregunta || cargando) return
 
     setError('')
     setEntrada('')
-    const nuevos = [...mensajes, { rol: 'user', texto: pregunta }]
+    setUltimaPregunta(pregunta)
+    const nuevos = [...(historialBase ?? mensajes), { rol: 'user', texto: pregunta }]
     setMensajes(nuevos)
     setCargando(true)
 
     try {
+      // El backend identifica al paciente a partir de este token firmado; no
+      // se envía ningún id en el cuerpo, que sería falsificable.
+      const { data: { session } } = await supabase.auth.getSession()
+      if (!session?.access_token) {
+        throw new Error('Tu sesión ha caducado. Vuelve a iniciar sesión para usar el asistente.')
+      }
+
       const res = await fetch(`${CHAT_URL}/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
         body: JSON.stringify({
           mensajes: nuevos.map(m => ({ rol: m.rol, texto: m.texto })),
           contexto: usarContexto && contexto ? contexto : null,
@@ -178,6 +198,9 @@ export default function ChatAsistente() {
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
+        if (res.status === 401) {
+          throw new Error(err.detail || 'Sesión no válida. Vuelve a iniciar sesión.')
+        }
         throw new Error(err.detail || `Error ${res.status}`)
       }
       const data = await res.json()
@@ -191,6 +214,16 @@ export default function ChatAsistente() {
     } finally {
       setCargando(false)
     }
+  }
+
+  // Reenvía la última pregunta descartando la que quedó sin respuesta, para
+  // que no aparezca dos veces en el hilo.
+  function reintentar() {
+    if (!ultimaPregunta || cargando) return
+    const base = mensajes[mensajes.length - 1]?.rol === 'user'
+      ? mensajes.slice(0, -1)
+      : mensajes
+    enviar(ultimaPregunta, base)
   }
 
   const anchoPanel = expandido ? 'w-full sm:w-[min(900px,92vw)]' : 'w-full sm:w-[440px]'
@@ -317,8 +350,17 @@ export default function ChatAsistente() {
               )}
 
               {error && (
-                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700">
-                  {error}
+                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700 flex items-start gap-3">
+                  <span className="flex-1">{error}</span>
+                  {ultimaPregunta && (
+                    <button
+                      onClick={reintentar}
+                      disabled={cargando}
+                      className="shrink-0 font-medium underline hover:text-red-900 disabled:opacity-50"
+                    >
+                      Reintentar
+                    </button>
+                  )}
                 </div>
               )}
 

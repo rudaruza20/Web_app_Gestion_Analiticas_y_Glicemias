@@ -3,13 +3,15 @@ import io
 import json
 import os
 import re
+import time
 from datetime import datetime
 
 import anthropic
+import jwt
 import pdfplumber
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -915,19 +917,95 @@ def _build_datetime(date_str: str, time_str: str) -> str | None:
 # preguntas analíticas útiles (correlaciones, agrupación por franja horaria,
 # comparativas por trimestre) requieren consultas a medida.
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+# Conexión del asistente. DEBE ser el rol de solo lectura `chatbot_ro`:
+# no es propietario de las tablas ni tiene BYPASSRLS, así que las políticas
+# RLS (paciente_id = auth.uid()) se le aplican. Con el rol `postgres`, que es
+# superusuario, las políticas se ignoran y el asistente vería los datos de
+# todos los pacientes.
+DATABASE_URL = os.environ.get("DATABASE_URL_CHATBOT")
 
 # Contexto clínico del paciente: se lee del entorno para no versionar datos
 # de salud en el repositorio.
 CONTEXTO_CLINICO = os.environ.get("CONTEXTO_CLINICO", "").strip()
 
+# Verificación de identidad -------------------------------------------------
+# Supabase firma los tokens de sesión con ES256 y publica la clave PÚBLICA en
+# su endpoint JWKS, así que no hace falta custodiar ningún secreto: basta con
+# comprobar la firma contra esa clave.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "http://127.0.0.1:54321").rstrip("/")
+_JWKS_URL = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
+
+# PyJWKClient cachea las claves; se crea de forma perezosa para no bloquear el
+# arranque si Supabase todavía no está levantado.
+_jwks_client = None
+
+
+def _cliente_jwks() -> jwt.PyJWKClient:
+    global _jwks_client
+    if _jwks_client is None:
+        _jwks_client = jwt.PyJWKClient(_JWKS_URL, cache_keys=True)
+    return _jwks_client
+
+
+def _paciente_desde_token(authorization: str | None) -> str:
+    """Verifica el token de sesión y devuelve el id del paciente.
+
+    El id se toma SIEMPRE del token firmado, nunca del cuerpo de la petición:
+    un campo enviado por el cliente sería trivial de falsificar y permitiría
+    consultar los datos de otro paciente.
+    """
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Falta el token de sesión")
+
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        clave = _cliente_jwks().get_signing_key_from_jwt(token)
+        datos = jwt.decode(
+            token,
+            clave.key,
+            algorithms=["ES256", "RS256"],
+            audience="authenticated",
+            options={"require": ["exp", "sub"]},
+        )
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="La sesión ha caducado, vuelve a entrar")
+    except Exception:
+        # Sin detalles: describir por qué falla la validación ayudaría a
+        # alguien que estuviera probando tokens manipulados.
+        raise HTTPException(status_code=401, detail="Token de sesión no válido")
+
+    paciente_id = datos.get("sub")
+    if not paciente_id:
+        raise HTTPException(status_code=401, detail="El token no identifica a ningún paciente")
+    return paciente_id
+
+
+def _verificar_rol_seguro() -> None:
+    """Comprueba que la conexión del asistente no puede saltarse RLS.
+
+    Salvaguarda contra regresiones: si alguien devuelve la cadena de conexión
+    al rol `postgres`, el fallo debe ser ruidoso e inmediato en lugar de
+    reabrir en silencio el acceso a los datos de todos los pacientes.
+    """
+    if not DATABASE_URL:
+        return
+    with psycopg.connect(DATABASE_URL, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT current_user, rolsuper, rolbypassrls "
+                "FROM pg_roles WHERE rolname = current_user"
+            )
+            usuario, es_super, ignora_rls = cur.fetchone()
+    if es_super or ignora_rls:
+        raise RuntimeError(
+            f"DATABASE_URL_CHATBOT usa el rol '{usuario}', que puede saltarse RLS. "
+            "El asistente debe conectarse con 'chatbot_ro' (solo lectura y sujeto "
+            "a las políticas por paciente)."
+        )
+
 _CHAT_MAX_ITERACIONES = 5   # tope de llamadas a herramienta por pregunta
 _CHAT_MAX_FILAS = 200       # filas devueltas al modelo por consulta
 _CHAT_MAX_HISTORIAL = 10    # mensajes de historial conservados
-
-# Literales entre comillas simples: se eliminan antes de buscar palabras
-# prohibidas para no dar falsos positivos (p.ej. una nota que diga "update").
-_RE_LITERALES = re.compile(r"'[^']*'")
 
 _RE_PROHIBIDAS = re.compile(
     r"\b(insert|update|delete|drop|alter|truncate|create|grant|revoke|copy|"
@@ -936,34 +1014,103 @@ _RE_PROHIBIDAS = re.compile(
 )
 
 
+def _solo_codigo_sql(sql: str) -> str:
+    """Devuelve la consulta sin comentarios y con los literales vaciados.
+
+    Las comprobaciones deben mirar únicamente el código real. El modelo suele
+    encabezar sus consultas con un comentario ("-- Contar episodios…"), y con
+    una comparación literal contra SELECT/WITH eso se rechazaba por error.
+    Además, una palabra como "update" dentro de un comentario o de un literal
+    no debe disparar el bloqueo de operaciones prohibidas.
+    """
+    salida = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+
+        # Literal 'texto', admitiendo '' como comilla escapada
+        if c == "'":
+            salida.append("''")
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+
+        # Comentario de línea  -- …
+        if c == "-" and i + 1 < n and sql[i + 1] == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+            salida.append(" ")
+            continue
+
+        # Comentario de bloque  /* … */
+        if c == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+            salida.append(" ")
+            continue
+
+        salida.append(c)
+        i += 1
+
+    return "".join(salida)
+
+
 def _validar_sql(sql: str) -> str:
     """Valida que la consulta sea de solo lectura. Lanza ValueError si no."""
-    limpia = sql.strip().rstrip(";").strip()
-    if not limpia:
+    consulta = sql.strip()
+    if not consulta:
         raise ValueError("La consulta está vacía.")
-    if not re.match(r"^(select|with)\b", limpia, re.IGNORECASE):
+
+    codigo = _solo_codigo_sql(consulta).strip().rstrip(";").strip()
+    if not codigo:
+        raise ValueError("La consulta no contiene ninguna sentencia.")
+    if not re.match(r"^(select|with)\b", codigo, re.IGNORECASE):
         raise ValueError("Solo se permiten consultas SELECT o WITH.")
-    if ";" in limpia:
+    if ";" in codigo:
         raise ValueError("No se permiten varias sentencias en una consulta.")
-    sin_literales = _RE_LITERALES.sub("''", limpia)
-    prohibida = _RE_PROHIBIDAS.search(sin_literales)
+
+    prohibida = _RE_PROHIBIDAS.search(codigo)
     if prohibida:
         raise ValueError(f"Operación no permitida: {prohibida.group(1).upper()}.")
-    return limpia
+
+    # Se ejecuta la consulta original: los comentarios son inocuos para Postgres
+    return consulta.rstrip(";").strip()
 
 
-def _ejecutar_sql(sql: str) -> tuple[list[str], list[tuple], bool]:
-    """Ejecuta la consulta en una transacción de solo lectura.
+def _ejecutar_sql(sql: str, paciente_id: str) -> tuple[list[str], list[tuple], bool]:
+    """Ejecuta la consulta aislada a un solo paciente y en solo lectura.
+
+    El aislamiento lo garantiza el motor, no la consulta: se fija
+    `request.jwt.claims`, que es de donde auth.uid() toma la identidad en las
+    políticas RLS. Aunque el modelo escriba `SELECT * FROM analiticas` sin
+    ninguna cláusula WHERE, Postgres devolverá únicamente las filas de este
+    paciente. Filtrar inyectando SQL sería frágil con subconsultas y CTEs.
 
     Devuelve (columnas, filas, truncado).
     """
     if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL no está configurada en el entorno.")
+        raise RuntimeError("DATABASE_URL_CHATBOT no está configurada en el entorno.")
+    if not paciente_id:
+        raise RuntimeError("No hay paciente autenticado para la consulta.")
 
     with psycopg.connect(DATABASE_URL, connect_timeout=5) as conn:
         conn.read_only = True          # el motor rechaza cualquier escritura
         with conn.cursor() as cur:
             cur.execute("SET statement_timeout = 8000")
+            # SET LOCAL: la identidad vive solo dentro de esta transacción
+            cur.execute(
+                "SELECT set_config('request.jwt.claims', %s, true)",
+                (json.dumps({"sub": paciente_id}),),
+            )
             cur.execute(sql)
             if cur.description is None:
                 return [], [], False
@@ -989,11 +1136,16 @@ def _formatear_resultado(columnas: list[str], filas: list[tuple], truncado: bool
     return cabecera + "\n" + "\n".join(lineas)
 
 
-def _listar_parametros() -> list[str]:
-    """Nombres exactos de parámetro presentes en la base de datos."""
+def _listar_parametros(paciente_id: str) -> list[str]:
+    """Nombres de parámetro del paciente autenticado.
+
+    Va filtrado igual que el resto: la propia lista revelaría qué pruebas
+    tiene otro paciente aunque las consultas sí estuvieran aisladas.
+    """
     try:
         _, filas, _ = _ejecutar_sql(
-            "SELECT DISTINCT parametro FROM analitica_valores ORDER BY parametro"
+            "SELECT DISTINCT parametro FROM analitica_valores ORDER BY parametro",
+            paciente_id,
         )
         return [f[0] for f in filas if f[0]]
     except Exception:
@@ -1020,8 +1172,8 @@ pacientes
   id uuid PK | (perfil del paciente)"""
 
 
-def _system_prompt_chat() -> str:
-    parametros = _listar_parametros()
+def _system_prompt_chat(paciente_id: str) -> str:
+    parametros = _listar_parametros(paciente_id)
     lista = "\n".join(f"  - {p}" for p in parametros) if parametros else "  (sin datos)"
     hoy = datetime.now().strftime("%Y-%m-%d")
 
@@ -1053,6 +1205,37 @@ Usa estos literales exactos en los WHERE; no inventes ni adivines nombres.
 1. Traduce la pregunta a UNA consulta SQL y ejecútala con la herramienta.
 2. Puedes encadenar varias consultas si necesitas afinar el análisis.
 3. Interpreta los resultados con lenguaje claro y orientado al cuidador.
+
+## Cómo escribir el SQL (PostgreSQL)
+Las consultas se ejecutan tal cual contra PostgreSQL. Dos errores frecuentes
+que hacen fallar la consulta y que debes evitar:
+
+1. NO uses funciones de agregado (MIN, MAX, COUNT, AVG, SUM) dentro de
+   GROUP BY: no se puede agrupar por algo que se calcula después de agrupar.
+   Si necesitas agrupar por una expresión que contiene un agregado, calcúlala
+   en un CTE y agrupa en la consulta exterior.
+
+2. NO anides una función de ventana dentro de otra definición de ventana
+   (por ejemplo, LAG(...) OVER (...) dentro de la expresión de otro OVER).
+   Calcula la primera ventana en un CTE y usa su resultado fuera.
+
+Patrón para agrupar registros en "episodios" según los huecos entre fechas,
+que resuelve ambos casos:
+
+    WITH d AS (
+      SELECT fecha, fecha - LAG(fecha) OVER (ORDER BY fecha) AS salto
+      FROM analiticas
+    )
+    SELECT fecha,
+           SUM(CASE WHEN salto > 7 OR salto IS NULL THEN 1 ELSE 0 END)
+             OVER (ORDER BY fecha) AS episodio
+    FROM d
+
+Otras indicaciones:
+- Prefiere agregaciones (COUNT, AVG, corr, GROUP BY) a volcar filas: solo se
+  devuelven las primeras 200.
+- Puedes usar comentarios SQL, agregados y funciones de ventana sin problema.
+- Si una consulta falla, corrige el SQL a partir del error y reintenta.
 
 ## Reglas de interpretación (importantes)
 - Indica SIEMPRE el número de observaciones (n) en que se basa una conclusión.
@@ -1099,6 +1282,67 @@ _HERRAMIENTAS_CHAT = [
 ]
 
 
+# Fallos transitorios del proveedor: se reintentan de forma automática con
+# espera creciente, de modo que un corte breve resulte invisible al usuario.
+_CHAT_ESPERAS = (1, 3)   # segundos entre intentos -> 3 intentos en total
+
+_ERRORES_TRANSITORIOS = (
+    anthropic.APIConnectionError,   # incluye APITimeoutError
+    anthropic.RateLimitError,
+    anthropic.InternalServerError,
+)
+
+
+def _mensaje_error_modelo(exc: Exception) -> str:
+    """Traduce el fallo a algo que el cuidador pueda entender y accionar.
+
+    Volcar la excepción cruda daba mensajes como "Error del modelo:
+    Connection error.", que no dicen a quién afecta ni qué hacer.
+    """
+    if isinstance(exc, anthropic.APIConnectionError):
+        return ("No se pudo contactar con el servicio de análisis. "
+                "Comprueba tu conexión e inténtalo de nuevo.")
+    if isinstance(exc, anthropic.RateLimitError):
+        return ("El servicio de análisis está saturado ahora mismo. "
+                "Espera unos segundos e inténtalo de nuevo.")
+    if isinstance(exc, anthropic.InternalServerError):
+        return ("El servicio de análisis no está disponible temporalmente. "
+                "Inténtalo de nuevo en un momento.")
+    if isinstance(exc, anthropic.AuthenticationError):
+        return ("La clave de la API no es válida. "
+                "Revisa ANTHROPIC_API_KEY en service/.env.")
+    return "No se pudo completar el análisis. Inténtalo de nuevo."
+
+
+def _llamar_modelo(system, mensajes):
+    """Llama al modelo reintentando los fallos pasajeros.
+
+    Se desactivan los reintentos internos del SDK (max_retries=0) para que la
+    política de espera sea solo esta y no se multipliquen los intentos.
+    """
+    cliente = _anthropic.with_options(max_retries=0)
+    ultimo: Exception | None = None
+
+    for intento in range(len(_CHAT_ESPERAS) + 1):
+        try:
+            return cliente.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=2048,
+                system=system,
+                tools=_HERRAMIENTAS_CHAT,
+                messages=mensajes,
+            )
+        except _ERRORES_TRANSITORIOS as exc:
+            ultimo = exc
+            if intento < len(_CHAT_ESPERAS):
+                time.sleep(_CHAT_ESPERAS[intento])
+        except Exception as exc:
+            # Fallo no recuperable: reintentar no arreglaría nada
+            raise HTTPException(status_code=502, detail=_mensaje_error_modelo(exc)) from exc
+
+    raise HTTPException(status_code=503, detail=_mensaje_error_modelo(ultimo))
+
+
 class MensajeChat(BaseModel):
     rol: str      # "user" | "assistant"
     texto: str
@@ -1110,13 +1354,16 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/chat")
-async def chat(req: ChatRequest):
+async def chat(req: ChatRequest, authorization: str | None = Header(default=None)):
+    # La identidad se resuelve ANTES de tocar la base de datos
+    paciente_id = _paciente_desde_token(authorization)
+
     if not req.mensajes:
         raise HTTPException(status_code=400, detail="No se recibió ningún mensaje")
     if not DATABASE_URL:
         raise HTTPException(
             status_code=500,
-            detail="DATABASE_URL no está configurada en service/.env",
+            detail="DATABASE_URL_CHATBOT no está configurada en service/.env",
         )
 
     historial = req.mensajes[-_CHAT_MAX_HISTORIAL:]
@@ -1140,23 +1387,14 @@ async def chat(req: ChatRequest):
 
     system = [{
         "type": "text",
-        "text": _system_prompt_chat(),
+        "text": _system_prompt_chat(paciente_id),
         "cache_control": {"type": "ephemeral"},
     }]
 
     pasos: list[dict] = []
 
     for _ in range(_CHAT_MAX_ITERACIONES):
-        try:
-            respuesta = _anthropic.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=2048,
-                system=system,
-                tools=_HERRAMIENTAS_CHAT,
-                messages=mensajes,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=502, detail=f"Error del modelo: {exc}") from exc
+        respuesta = _llamar_modelo(system, mensajes)
 
         if respuesta.stop_reason != "tool_use":
             texto = "".join(b.text for b in respuesta.content if b.type == "text")
@@ -1171,7 +1409,7 @@ async def chat(req: ChatRequest):
             consulta = (bloque.input or {}).get("consulta", "")
             try:
                 sql = _validar_sql(consulta)
-                columnas, filas, truncado = _ejecutar_sql(sql)
+                columnas, filas, truncado = _ejecutar_sql(sql, paciente_id)
                 contenido = _formatear_resultado(columnas, filas, truncado)
                 pasos.append({"sql": sql, "n_filas": len(filas), "truncado": truncado})
                 es_error = False
@@ -1196,3 +1434,13 @@ async def chat(req: ChatRequest):
         ),
         "pasos": pasos,
     }
+
+
+@app.on_event("startup")
+def _comprobar_aislamiento() -> None:
+    """Impide arrancar si el asistente pudiera saltarse el aislamiento por paciente."""
+    if not DATABASE_URL:
+        print("AVISO: DATABASE_URL_CHATBOT no configurada; el asistente no funcionará.")
+        return
+    _verificar_rol_seguro()
+    print("Aislamiento por paciente verificado: el asistente usa un rol sujeto a RLS.")
